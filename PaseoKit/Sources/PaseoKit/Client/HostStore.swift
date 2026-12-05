@@ -150,6 +150,10 @@ public final class HostStore: Identifiable {
     @ObservationIgnored private var timelineSubscriptionId: String?
     @ObservationIgnored var subscriptionIds: Set<String> = []
     @ObservationIgnored private var streamBuffer: [String: [JSONValue]] = [:]
+    /// Pushed tokens waiting for the next frame. The daemon sends every token on its own; applying each one re-rendered
+    /// the timeline per token, so they are applied together, in order, at most once per frame.
+    @ObservationIgnored private var pendingStream: [(agentId: String, payload: JSONValue)] = []
+    @ObservationIgnored private var streamFlushScheduled = false
     @ObservationIgnored private var catchingUp: [String: DaemonConnection] = [:]
     @ObservationIgnored private var focusedAgentId: String?
     @ObservationIgnored var focusedTerminalId: String?
@@ -525,7 +529,7 @@ public final class HostStore: Identifiable {
             }
         case "agent_stream":
             guard let agentId = p["agentId"]?.stringValue else { return }
-            applyStream(agentId, p)
+            queueStream(agentId, p)
         case "agent.timeline.replacement":
             if let agentId = p["agentId"]?.stringValue { reloadTimeline(agentId) }
         case "agent_permission_request", "agent_permission_resolved":
@@ -677,6 +681,20 @@ public final class HostStore: Identifiable {
         for p in buffered { applyStream(agentId, p) }
     }
 
+    private func queueStream(_ agentId: String, _ payload: JSONValue) {
+        pendingStream.append((agentId, payload))
+        guard !streamFlushScheduled else { return }
+        streamFlushScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(16))
+            guard let self else { return }
+            let batch = pendingStream
+            pendingStream = []
+            streamFlushScheduled = false
+            for item in batch { applyStream(item.agentId, item.payload) }
+        }
+    }
+
     private func applyStream(_ agentId: String, _ payload: JSONValue) {
         guard openAgents.contains(agentId) else { return }
         if let item = payload["event"]?["item"], item["type"]?.stringValue == "tool_call",
@@ -687,10 +705,9 @@ public final class HostStore: Identifiable {
             streamBuffer[agentId, default: []].append(payload)
             return
         }
-        var t = timelines[agentId]!
-        let before = t.endSeq
-        let result = t.applyStream(payload)
-        timelines[agentId] = t
+        // Mutate in place: copying the timeline out and back made every token copy the whole rows array.
+        let before = timelines[agentId]!.endSeq
+        let result = timelines[agentId]!.applyStream(payload)
         if result == .gap || result == .stale || result == .epochChanged {
             let item = payload["event"]?["item"]
             AppLog.shared.record("时间线", "\(agentId.prefix(8)) 推送 seq=\(payload["seq"]?.doubleValue.map { String(Int($0)) } ?? "无") endSeq=\(before.map(String.init) ?? "空") → \(result)（\(item?["type"]?.stringValue ?? payload["event"]?["type"]?.stringValue ?? "?")）")
