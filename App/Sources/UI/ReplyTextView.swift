@@ -39,14 +39,15 @@ struct ReplySelectionPreference: PreferenceKey {
 struct ReplyTextView: View {
     let blocks: [MarkdownBlock]
     @Environment(\.findQuery) private var query
-    @Environment(\.self) private var environment
+    // Only the colour scheme: reading `\.self` re-ran every reply on any environment write above it.
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
     @Environment(\.openWebLinkInApp) private var openInApp
     @State private var cache = ReplyDocumentCache()
     @State private var selecting = false
 
     var body: some View {
-        NativeReplyText(document: cache.document(blocks, query: query, environment: environment),
+        NativeReplyText(document: cache.document(blocks, query: query, colorScheme: colorScheme),
                         openLink: { openURL($0) }, openInApp: openInApp, selectionChanged: { selecting = $0 })
             .preference(key: ReplySelectionPreference.self, value: selecting)
     }
@@ -67,9 +68,16 @@ struct ReplyDocument {
     private var codeCaches: [Int: CodeHighlightCache] = [:]
     private var appearance: String = ""
 
-    func document(_ blocks: [MarkdownBlock], query: String, environment: EnvironmentValues) -> ReplyDocument {
-        let appearance = "\(environment.colorScheme)-\(Theme.content)-\(query)"
-        if appearance != self.appearance { pieces = [:]; self.appearance = appearance }
+    private var lastBlocks: [MarkdownBlock]?
+    private var lastDocument: ReplyDocument?
+
+    func document(_ blocks: [MarkdownBlock], query: String, colorScheme: ColorScheme) -> ReplyDocument {
+        let appearance = "\(colorScheme)-\(Theme.content)-\(query)"
+        if appearance != self.appearance { pieces = [:]; self.appearance = appearance; lastDocument = nil }
+        // Same input as last pass: hand back the same document, so the text view skips re-applying and re-measuring it.
+        if let lastDocument, lastBlocks == blocks { return lastDocument }
+        var environment = EnvironmentValues()
+        environment.colorScheme = colorScheme
         let result = NSMutableAttributedString(string: "")
         var codes: [ReplyDocument.Code] = []
         var used = Set<String>()
@@ -83,10 +91,11 @@ struct ReplyDocument {
         }
         func append(_ source: String, size: CGFloat = Theme.content, bold: Bool = false,
                     indent: CGFloat = 0, first: CGFloat? = nil, muted: Bool = false, literal: Bool = false,
-                    code: AttributedString? = nil) {
-            let key = "\(size)|\(bold)|\(indent)|\(first ?? indent)|\(muted)|\(literal)|\(source)"
+                    code: AttributedString? = nil, language: String? = nil) {
+            let key = "\(size)|\(bold)|\(indent)|\(first ?? indent)|\(muted)|\(literal)|\(language ?? "-")|\(source)"
             used.insert(key)
-            if code == nil, let cached = pieces[key] { result.append(cached); return }
+            // Highlighting is a pure function of code and language, so finished code blocks are reused too.
+            if let cached = pieces[key] { result.append(cached); return }
             var parsed = code ?? (literal ? AttributedString(source) : InlineMarkdown.parse(source))
             if !literal { FileLink.annotate(&parsed) }
             highlight(&parsed, query)
@@ -123,7 +132,7 @@ struct ReplyDocument {
                 }
                 text.append(NSAttributedString(string: String(parsed[run.range].characters), attributes: attributes))
             }
-            if code == nil { pieces[key] = text }
+            pieces[key] = text
             result.append(text)
         }
         for (index, block) in blocks.enumerated() {
@@ -148,14 +157,17 @@ struct ReplyDocument {
                 var cache = codeCaches[index] ?? CodeHighlightCache()
                 let highlighted = cache.highlight(code, language: language ?? "")
                 codeCaches[index] = cache
-                append(code, indent: 10, literal: true, code: highlighted)
+                append(code, indent: 10, literal: true, code: highlighted, language: language ?? "")
                 codes.append(.init(range: NSRange(location: start, length: result.length - start), text: code))
             default: break
             }
         }
         pieces = pieces.filter { used.contains($0.key) }
         codeCaches = codeCaches.filter { usedCodes.contains($0.key) }
-        return ReplyDocument(text: result, codes: codes)
+        let document = ReplyDocument(text: result, codes: codes)
+        lastBlocks = blocks
+        lastDocument = document
+        return document
     }
 }
 
@@ -174,10 +186,11 @@ struct ReplyDocument {
         if view.replySelectedRange.length > 0 { pending = document; return }
         pending = nil
         // TextKit 会整理字体属性，不能用处理后的 storage 判断原始文档是否变化。
-        guard appliedText?.isEqual(to: document.text) != true else { return }
-        appliedText = document.text.copy() as? NSAttributedString
+        guard appliedText !== document.text, appliedText?.isEqual(to: document.text) != true else { return }
+        let previous = appliedText
+        appliedText = document.text
         applying = true
-        view.replyStorage.setAttributedString(document.text)
+        ReplyTextDelta.apply(document.text, over: previous, to: view.replyStorage)
         view.replySelectedRange = NSRange(location: 0, length: 0)
         view.codes = document.codes
         view.invalidateReplyLayout()
@@ -278,10 +291,10 @@ final class ReplyTextHostView: NSView {
     }
     func size(_ text: NSAttributedString, width: CGFloat) -> CGSize {
         // 测量用的 TextKit 也会整理字体属性，保存输入副本以免误判为新正文。
-        if sourceText?.isEqual(to: text) != true {
-            sourceText = text.copy() as? NSAttributedString
+        if sourceText !== text, sourceText?.isEqual(to: text) != true {
+            ReplyTextDelta.apply(text, over: sourceText, to: storage)
+            sourceText = text
             measuredSizes.removeAll(keepingCapacity: true)
-            storage.setAttributedString(text)
         }
         if let size = measuredSizes[width] { return size }
         container.containerSize = CGSize(width: width, height: .greatestFiniteMagnitude)
@@ -342,19 +355,22 @@ final class ReplyNativeTextView: NSTextView {
         if resigned { setSelectedRange(NSRange(location: 0, length: 0)) }
         return resigned
     }
-    var codes: [ReplyDocument.Code] = [] { didSet { rebuildButtons() } }
+    var codes: [ReplyDocument.Code] = [] { didSet { if codes.count != copyButtons.count { syncButtons() } } }
     private var copyButtons: [NSButton] = []
+    private static let copyImage = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: String(localized: "复制代码"))!
     func invalidateReplyLayout() { invalidateIntrinsicContentSize(); needsLayout = true; needsDisplay = true }
-    private func rebuildButtons() {
-        copyButtons.forEach { $0.removeFromSuperview() }
-        copyButtons = codes.indices.map { index in
-            let button = NSButton(image: NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: String(localized: "复制代码"))!, target: self, action: #selector(copyCode(_:)))
-            button.tag = index; button.isBordered = false; button.toolTip = String(localized: "复制代码")
+    /// Adds or removes only the difference. Rebuilding every button on each streamed token churned subviews, and each
+    /// churn re-ran the hosting window's SwiftUI layout.
+    private func syncButtons() {
+        while copyButtons.count > codes.count { copyButtons.removeLast().removeFromSuperview() }
+        while copyButtons.count < codes.count {
+            let button = NSButton(image: Self.copyImage, target: self, action: #selector(copyCode(_:)))
+            button.tag = copyButtons.count; button.isBordered = false; button.toolTip = String(localized: "复制代码")
             addSubview(button)
-            return button
+            copyButtons.append(button)
         }
     }
-    @objc private func copyCode(_ sender: NSButton) { Pasteboard.copy(codes[sender.tag].text) }
+    @objc private func copyCode(_ sender: NSButton) { if codes.indices.contains(sender.tag) { Pasteboard.copy(codes[sender.tag].text) } }
     override func layout() {
         super.layout()
         for (index, rect) in codeRects.enumerated() { copyButtons[index].frame = CGRect(x: max(0, bounds.width - 30), y: rect.minY, width: 26, height: 22) }
@@ -512,3 +528,27 @@ final class ReplyNativeTextView: UITextView {
     }
 }
 #endif
+
+/// Streams grow a reply at its end. Replacing only the changed tail lets TextKit keep the layout of everything before
+/// it; `setAttributedString` threw the whole reply's layout away on every token, so each token cost the full length.
+enum ReplyTextDelta {
+    static func apply(_ new: NSAttributedString, over old: NSAttributedString?, to storage: NSTextStorage) {
+        guard let old, storage.length == old.length else { storage.setAttributedString(new); return }
+        let a = old.string as NSString, b = new.string as NSString
+        let limit = min(a.length, b.length)
+        var k = 0
+        while k < limit, a.character(at: k) == b.character(at: k) { k += 1 }
+        // Restart at the paragraph so a mark closing inside it (`**`, a code fence) restyles the whole line.
+        k = a.paragraphRange(for: NSRange(location: min(k, max(0, a.length - 1)), length: 0)).location
+        k = min(k, limit)
+        // Everything kept must also look the same; otherwise rebuild.
+        guard old.attributedSubstring(from: NSRange(location: 0, length: k))
+                .isEqual(to: new.attributedSubstring(from: NSRange(location: 0, length: k))) else {
+            storage.setAttributedString(new); return
+        }
+        storage.beginEditing()
+        storage.replaceCharacters(in: NSRange(location: k, length: storage.length - k),
+                                  with: new.attributedSubstring(from: NSRange(location: k, length: new.length - k)))
+        storage.endEditing()
+    }
+}

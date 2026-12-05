@@ -165,7 +165,17 @@ final class AppModel {
     @ObservationIgnored let sessionDisplayCaches = SessionDisplayCaches()
     @ObservationIgnored private var readingStates: [AgentRef: TimelineReadingState] = [:]
 
+    @ObservationIgnored private var recentReadingRefs: [AgentRef] = []
+
     func readingState(for ref: AgentRef) -> TimelineReadingState {
+        // Sessions outside the last eight drop their history snapshot (a full timeline copy each); the small
+        // reading position stays so returning to them still restores where the reader was.
+        recentReadingRefs.removeAll { $0 == ref }
+        recentReadingRefs.append(ref)
+        if recentReadingRefs.count > 8, let old = readingStates[recentReadingRefs.removeFirst()] {
+            // Deferred: this can run inside a view body, where writing observed state is not allowed.
+            Task { @MainActor in old.historyWindow = nil }
+        }
         if let state = readingStates[ref] { return state }
         let state = TimelineReadingState()
         readingStates[ref] = state
