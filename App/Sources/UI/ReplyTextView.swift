@@ -291,9 +291,11 @@ final class ReplyTextHostView: NSView {
     }
     func size(_ text: NSAttributedString, width: CGFloat) -> CGSize {
         // 测量用的 TextKit 也会整理字体属性，保存输入副本以免误判为新正文。
-        if sourceText !== text, sourceText?.isEqual(to: text) != true {
+        // `text` can be the text view's own mutable storage, so keep a copy: a stored reference would already show
+        // the new text and the stale size would be returned.
+        if sourceText?.isEqual(to: text) != true {
             ReplyTextDelta.apply(text, over: sourceText, to: storage)
-            sourceText = text
+            sourceText = text.copy() as? NSAttributedString
             measuredSizes.removeAll(keepingCapacity: true)
         }
         if let size = measuredSizes[width] { return size }
