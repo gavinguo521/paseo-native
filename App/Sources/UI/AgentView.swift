@@ -443,7 +443,7 @@ struct AgentView: View {
             ScrollView {
                 // Plain VStack, not LazyVStack: lazy height estimates made the bottom anchor scroll past the end now and
                 // then after switching sessions (blank page until touched, seen on an iPhone; docs/STATUS.md).
-                TimelineStack {
+                VStack(alignment: .leading, spacing: 14) {
                     // The scroll target layout must start at (0, 0) and span the full width: SwiftUI resolves scroll
                     // targets from its left / bottom edge, so an outer padding of 16 showed up as a sideways offset of 16
                     // (column hugging the left edge) and a bottom 16 short. The reading column is applied per row instead,
@@ -1025,16 +1025,3 @@ struct TimelineNavigationTarget {
     }
 }
 
-
-/// macOS lays the timeline out lazily: with an eager stack every streamed token re-measured every row and its alignment
-/// guides. iOS keeps the eager stack because of the bottom-anchor issue noted above.
-struct TimelineStack<Content: View>: View {
-    @ViewBuilder var content: Content
-    var body: some View {
-        #if os(macOS)
-        LazyVStack(alignment: .leading, spacing: 14) { content }
-        #else
-        VStack(alignment: .leading, spacing: 14) { content }
-        #endif
-    }
-}
