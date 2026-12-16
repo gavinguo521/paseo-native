@@ -73,7 +73,7 @@ for b in "$APP" "$WIDGET"; do
 done
 
 # 分发签名：App Store 描述文件不带设备列表；推送要 production；不能带调试权限。
-grep -q "Authority=Apple Distribution" <<< "$(codesign -dvv "$APP" 2>&1)" && ok "Apple Distribution 签名" || bad "不是 Apple Distribution 签名"
+grep -qE "Authority=(Apple|iPhone) Distribution" <<< "$(codesign -dvv "$APP" 2>&1)" && ok "App Store 分发签名" || bad "不是 Apple/iPhone Distribution 签名"
 security cms -D -i "$APP/embedded.mobileprovision" > "$DIST/profile.plist" 2>/dev/null
 /usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" "$DIST/profile.plist" >/dev/null 2>&1 \
   && bad "描述文件带设备列表（是 Ad Hoc / 开发用的，不是 App Store 的）" || ok "App Store 描述文件"

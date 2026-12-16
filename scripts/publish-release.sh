@@ -19,7 +19,8 @@ PUBLIC_VERSION=$(gh api "repos/$REPO/contents/project.yml" -H 'Accept: applicati
 [[ "$PUBLIC_VERSION" == "$VERSION" ]] || { echo "✗ 公开仓库的版本是 $PUBLIC_VERSION，不是 $VERSION，先跑 scripts/publish-oss.sh"; exit 1; }
 
 # 再确认一次包里是公证过的、版本号对得上
-M=$(hdiutil attach -nobrowse -readonly "$DMG" | tail -1 | awk -F'\t' '{print $NF}')
+M=$(hdiutil attach -nobrowse -readonly "$DMG" | awk -F'\t' '$NF ~ "^/Volumes/" {print $NF; exit}')
+[[ -n "$M" ]] || { echo "✗ 没找到 dmg 挂载点"; exit 1; }
 trap 'hdiutil detach -quiet "$M" 2>/dev/null || true' EXIT
 APP="$M/Paseo Native.app"
 spctl -a -t exec "$APP" || { echo "✗ 没通过 Gatekeeper（没公证？）"; exit 1; }
