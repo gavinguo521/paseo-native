@@ -37,6 +37,8 @@ extension EnvironmentValues {
 /// the reading window fixed as live messages arrive; older items are revealed explicitly.
 struct TimelineRenderWindow {
     static let pageSize = 16
+    /// Rows kept while following the bottom before the window slides back to the last page.
+    static let followCap = 48
     var startID: String?
 
     func start(in items: [DisplayItem]) -> Int {

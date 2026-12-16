@@ -599,7 +599,7 @@ struct CodeBlock: View {
     }
 }
 
-enum MarkdownBlock {
+enum MarkdownBlock: Equatable {
     /// 转义的竖线属于单元格内容，不能把它拆成新列。
     static func tableCells(_ line: String) -> [String] {
         var cells: [String] = [], cell = "", escaped = false
@@ -626,7 +626,7 @@ enum MarkdownBlock {
         }
     }
 
-    struct ListItem { let marker: String; let text: String; let indent: Int }
+    struct ListItem: Equatable { let marker: String; let text: String; let indent: Int }
     case heading(Int, String)
     case paragraph(String)
     case list([ListItem])

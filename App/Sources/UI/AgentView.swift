@@ -38,6 +38,8 @@ struct AgentView: View {
     @State private var displayCache: DisplayItemCache
     /// One older page at a time.
     @State private var loadingOlder = false
+    /// Link handlers built once: fresh closures in the environment invalidated every markdown and reply row each pass.
+    @State private var links = TimelineLinkRouter()
 
     init(host: HostStore, agentId: String, workspace: Workspace?, reading: TimelineReadingState = TimelineReadingState(), displayCache: DisplayItemCache = DisplayItemCache(), messageNavigation: (@MainActor (AgentRef) -> Void)? = nil) {
         self.host = host; self.agentId = agentId; self.workspace = workspace
@@ -433,6 +435,10 @@ struct AgentView: View {
     }
 
     var body: some View {
+        let _ = links.update(open: { url in openLink(url) }, inApp: { url in
+                guard let workspace else { return }
+                model.select(.browser(url.absoluteString), in: WorkspaceRef(serverId: host.id, workspaceId: workspace.id))
+        })
         VStack(spacing: 0) {
             ScrollView {
                 // Plain VStack, not LazyVStack: lazy height estimates made the bottom anchor scroll past the end now and
@@ -522,11 +528,8 @@ struct AgentView: View {
             #endif
             // Newer systems soften the top edge and hide the bottom effect; iOS 18 uses standard edges.
             .compatibleScrollEdgeEffects()
-            .environment(\.openURL, OpenURLAction { url in openLink(url) })
-            .environment(\.openWebLinkInApp, { url in
-                guard let workspace else { return }
-                model.select(.browser(url.absoluteString), in: WorkspaceRef(serverId: host.id, workspaceId: workspace.id))
-            })
+            .environment(\.openURL, links.openURL)
+            .environment(\.openWebLinkInApp, links.openInApp)
             .overlay(alignment: .top) { if finding { findBar } }
             .popover(isPresented: $showOutline, arrowEdge: .top) { outline.compactPopover() }
             .alert("操作失败", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
@@ -554,7 +557,15 @@ struct AgentView: View {
                 if phase == .interacting { userScrolled = true }
             }
             .onChange(of: displayedTimeline?.revision) { _, _ in
-                if !loadingOlder { renderWindow.pin(allDisplayItems) }
+                guard !loadingOlder else { return }
+                let items = allDisplayItems
+                // Following the bottom: let the window slide instead of growing for the whole run. Every row is laid out
+                // eagerly (plain VStack), so a window that only grows made each token re-place more and more rows.
+                if atBottom, reading.historyWindow == nil, prependGeometry == nil, restoreOffset == nil,
+                   items.count - renderWindow.start(in: items) > TimelineRenderWindow.followCap {
+                    renderWindow = TimelineRenderWindow()
+                }
+                renderWindow.pin(items)
             }
             // Initial bottom-anchor layout can briefly report offset zero. Only user scrolling loads older pages.
             .onScrollGeometryChange(for: Bool.self) { g in
@@ -998,3 +1009,19 @@ struct TimelineNavigationTarget {
     let rowId: String
     let snapshot: AgentTimeline
 }
+
+
+/// Holds the latest link handlers behind identity-stable closures, so writing them into the environment does not
+/// invalidate every reader on each body pass (SwiftUI cannot compare closures).
+@MainActor final class TimelineLinkRouter {
+    private var open: (URL) -> OpenURLAction.Result = { _ in .systemAction }
+    private var inApp: (URL) -> Void = { _ in }
+    lazy var openURL = OpenURLAction { [unowned self] url in self.open(url) }
+    lazy var openInApp: @MainActor (URL) -> Void = { [unowned self] url in self.inApp(url) }
+
+    func update(open: @escaping (URL) -> OpenURLAction.Result, inApp: @escaping (URL) -> Void) {
+        self.open = open
+        self.inApp = inApp
+    }
+}
+
