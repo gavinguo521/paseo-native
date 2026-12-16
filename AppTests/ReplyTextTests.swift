@@ -34,7 +34,7 @@ import UIKit
     """
 
     private func document(_ source: String) -> ReplyDocument {
-        ReplyDocumentCache().document(MarkdownBlock.parse(source), query: "第二段", environment: EnvironmentValues())
+        ReplyDocumentCache().document(MarkdownBlock.parse(source), query: "第二段", colorScheme: .light)
     }
 
     @Test func richDocumentKeepsContentLinksAndCodeAcrossParagraphs() throws {
@@ -334,6 +334,30 @@ import UIKit
             #expect(!view.isScrollEnabled)
             #endif
         }
+    }
+
+    @Test func replyTextDeltaUpdatesTailAndHandlesEdgeCases() {
+        let storage = NSTextStorage()
+        let cache = ReplyDocumentCache()
+
+        // 空串到非空、尾部追加、段落内粗体闭合、头部改动回退全量、清空
+        let first = cache.document(MarkdownBlock.parse("第一段包含 emoji 👨‍👩‍👧‍👦\n\n第二段 **未闭合"), query: "", colorScheme: .light)
+        ReplyTextDelta.apply(first.text, over: nil, to: storage)
+        #expect(storage.string == first.text.string)
+
+        let second = cache.document(MarkdownBlock.parse("第一段包含 emoji 👨‍👩‍👧‍👦\n\n第二段 **已闭合** 继续追加"), query: "", colorScheme: .light)
+        ReplyTextDelta.apply(second.text, over: first.text, to: storage)
+        #expect(storage.string == second.text.string)
+        let boldRange = (storage.string as NSString).range(of: "已闭合")
+        #expect(boldRange.location != NSNotFound)
+
+        let rewritten = cache.document(MarkdownBlock.parse("开头被改写\n\n第二段 **已闭合** 继续追加"), query: "", colorScheme: .light)
+        ReplyTextDelta.apply(rewritten.text, over: second.text, to: storage)
+        #expect(storage.string == rewritten.text.string)
+
+        let empty = NSAttributedString(string: "")
+        ReplyTextDelta.apply(empty, over: rewritten.text, to: storage)
+        #expect(storage.length == 0)
     }
 
     private func surfaces(_ root: PlatformView) -> [ReplyNativeTextView] {

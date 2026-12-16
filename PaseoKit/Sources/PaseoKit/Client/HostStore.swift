@@ -152,8 +152,8 @@ public final class HostStore: Identifiable {
     @ObservationIgnored private var streamBuffer: [String: [JSONValue]] = [:]
     /// Pushed tokens waiting for the next frame. The daemon sends every token on its own; applying each one re-rendered
     /// the timeline per token, so they are applied together, in order, at most once per frame.
-    @ObservationIgnored private var pendingStream: [(agentId: String, payload: JSONValue)] = []
-    @ObservationIgnored private var streamFlushScheduled = false
+    @ObservationIgnored var pendingStream: [(agentId: String, payload: JSONValue)] = []
+    @ObservationIgnored private var streamFlushTask: Task<Void, Never>?
     @ObservationIgnored private var catchingUp: [String: DaemonConnection] = [:]
     @ObservationIgnored private var focusedAgentId: String?
     @ObservationIgnored var focusedTerminalId: String?
@@ -190,6 +190,7 @@ public final class HostStore: Identifiable {
         skipNextReconnectWait = false
         timelineSyncTask?.cancel()
         timelineSyncTask = nil
+        discardPendingStream()
         runTask?.cancel()
         runTask = nil
         heartbeatTask?.cancel()
@@ -360,6 +361,7 @@ public final class HostStore: Identifiable {
                     heartbeatTask?.cancel()
                     timelineSyncTask?.cancel()
                     timelineSyncTask = nil
+                    discardPendingStream()
                     binaryTask?.cancel()
                     latencyMs = nil
                     connection = nil
@@ -509,6 +511,7 @@ public final class HostStore: Identifiable {
                 if let id = p["agentId"]?.stringValue { agents[id] = nil }
             } else if let a = p["agent"].flatMap(Agent.init) {
                 let wasRunning = agents[a.id]?.status == .running
+                if wasRunning, a.status != .running { flushPendingStream(for: a.id) }
                 agents[a.id] = a
                 if wasRunning, a.status != .running { providerSubagentTurnEnded(a.id) }
             }
@@ -604,6 +607,7 @@ public final class HostStore: Identifiable {
             timelines[id] = nil
             timelineErrors[id] = nil
             streamBuffer[id] = nil
+            discardPendingStream(for: id)
             recentTimelines.removeAll { $0 == id }
         }
     }
@@ -672,7 +676,7 @@ public final class HostStore: Identifiable {
         timelineErrors[agentId] = nil
         timelines[agentId] = timeline
         SessionSwitchTrace.mark(agentId, "historyPublished", detail: "rows=\(timeline.rows.count) pages=\(pages)")
-        let buffered = streamBuffer.removeValue(forKey: agentId) ?? []
+        let buffered = (streamBuffer.removeValue(forKey: agentId) ?? []) + takePendingStream(for: agentId)
         // 回放已进入同步后的时间线；否则 applyStream 会把它们再次放回缓冲区。
         catchingUp[agentId] = nil
         timelineLoading.remove(agentId)
@@ -681,18 +685,54 @@ public final class HostStore: Identifiable {
         for p in buffered { applyStream(agentId, p) }
     }
 
-    private func queueStream(_ agentId: String, _ payload: JSONValue) {
+    func queueStream(_ agentId: String, _ payload: JSONValue) {
         pendingStream.append((agentId, payload))
-        guard !streamFlushScheduled else { return }
-        streamFlushScheduled = true
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(16))
-            guard let self else { return }
-            let batch = pendingStream
-            pendingStream = []
-            streamFlushScheduled = false
-            for item in batch { applyStream(item.agentId, item.payload) }
+        guard streamFlushTask == nil else { return }
+        streamFlushTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.flushPendingStream()
         }
+    }
+
+    func flushPendingStream(for agentId: String? = nil) {
+        if let agentId {
+            let batch = takePendingStream(for: agentId)
+            for payload in batch { applyStream(agentId, payload) }
+            return
+        }
+        let batch = pendingStream
+        pendingStream = []
+        streamFlushTask = nil
+        for item in batch { applyStream(item.agentId, item.payload) }
+    }
+
+    func discardPendingStream(for agentId: String? = nil) {
+        if let agentId {
+            pendingStream.removeAll { $0.agentId == agentId }
+            if pendingStream.isEmpty {
+                streamFlushTask?.cancel()
+                streamFlushTask = nil
+            }
+            return
+        }
+        pendingStream.removeAll()
+        streamFlushTask?.cancel()
+        streamFlushTask = nil
+    }
+
+    private func takePendingStream(for agentId: String) -> [JSONValue] {
+        var taken: [JSONValue] = []
+        pendingStream.removeAll { item in
+            guard item.agentId == agentId else { return false }
+            taken.append(item.payload)
+            return true
+        }
+        if pendingStream.isEmpty {
+            streamFlushTask?.cancel()
+            streamFlushTask = nil
+        }
+        return taken
     }
 
     private func applyStream(_ agentId: String, _ payload: JSONValue) {
@@ -732,9 +772,10 @@ public final class HostStore: Identifiable {
         else { Task { await catchUp(agentId, c) } }
     }
 
-    private func reloadTimeline(_ agentId: String) {
+    func reloadTimeline(_ agentId: String) {
         timelines[agentId] = nil
         streamBuffer[agentId] = nil
+        discardPendingStream(for: agentId)
         guard openAgents.contains(agentId), let c = connection else { return }
         timelineLoading.insert(agentId)
         Task { await catchUp(agentId, c) }

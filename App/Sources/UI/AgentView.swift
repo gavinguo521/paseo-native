@@ -1016,12 +1016,11 @@ struct TimelineNavigationTarget {
 @MainActor final class TimelineLinkRouter {
     private var open: (URL) -> OpenURLAction.Result = { _ in .systemAction }
     private var inApp: (URL) -> Void = { _ in }
-    lazy var openURL = OpenURLAction { [unowned self] url in self.open(url) }
-    lazy var openInApp: @MainActor (URL) -> Void = { [unowned self] url in self.inApp(url) }
+    lazy var openURL = OpenURLAction { [weak self] url in self?.open(url) ?? .systemAction }
+    lazy var openInApp: @MainActor (URL) -> Void = { [weak self] url in self?.inApp(url) }
 
     func update(open: @escaping (URL) -> OpenURLAction.Result, inApp: @escaping (URL) -> Void) {
         self.open = open
         self.inApp = inApp
     }
 }
-

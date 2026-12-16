@@ -172,9 +172,15 @@ final class AppModel {
         // reading position stays so returning to them still restores where the reader was.
         recentReadingRefs.removeAll { $0 == ref }
         recentReadingRefs.append(ref)
-        if recentReadingRefs.count > 8, let old = readingStates[recentReadingRefs.removeFirst()] {
-            // Deferred: this can run inside a view body, where writing observed state is not allowed.
-            Task { @MainActor in old.historyWindow = nil }
+        if recentReadingRefs.count > 8 {
+            let evicted = recentReadingRefs.removeFirst()
+            if let old = readingStates[evicted], old.historyWindow != nil {
+                // Deferred: this can run inside a view body, where writing observed state is not allowed.
+                Task { @MainActor [weak self] in
+                    guard let self, !self.recentReadingRefs.contains(evicted) else { return }
+                    old.historyWindow = nil
+                }
+            }
         }
         if let state = readingStates[ref] { return state }
         let state = TimelineReadingState()
